@@ -1,0 +1,410 @@
+---
+title: "COGENT data management, step 01: Build the GA analysis dataset"
+author: "Eliza Kleban"
+date: "2026-11-20"
+output: html_document
+---
+
+
+## What this step does
+This step creates our final, cleaned and converted dataset that will be used to run the final analysis on our primary outcome
+
+## Settings
+
+This is the only line to change when a new version of the database is ready. It is the name of the .rds file made by step 04 (04_convert_variables), in `02_cleaning/cleaned_data`. 
+
+```{r settings}
+converted_rds <- "COGENT_converted_2026-11-30.rds"
+```
+
+
+## Packages and folders
+
+Load the necessary packages and set the input and output folders. Read the RDS file.
+
+```{r packages, message = FALSE}
+library(here)
+
+input_folder    <- here("02_cleaning", "cleaned_data")
+output_folder <- here("03_data_management", "analysis_datasets")
+
+converted <- readRDS(file.path(input_folder, converted_rds))
+```
+
+
+## Explore converted dataset
+```{r}
+# check which tables are in the converted dataset
+names(converted)
+
+# pull out each table
+antenatal <- converted[["antenatal"]]
+mother_postpartum <- converted[["mother_postpartum"]]
+infant <- converted[["infant"]]
+background <- converted[["background"]]
+```
+
+## Choose variables
+
+From each table, only the variables needed for the analysis are kept
+```{r}
+pick <- function(df, cols) {
+  missing <- setdiff(cols, names(df))
+  if (length(missing) > 0) stop("Not found: ", paste(missing, collapse = ", "))
+  out <- df[, cols, drop = FALSE]
+  names(out) <- names(cols)
+  out
+}
+
+antenatal_small <- pick(antenatal, c(
+  study_id           = "Study_ID",
+  group              = "Group",
+  clinic             = "Clinic",
+  enroll_date        = "Visit_1_date",
+  us_date            = "Date_of_US",
+  us_ga_days         = "US_GA_days",
+  ante_status_1      = "Antenatal_treatment_status_1",
+  ante_status_1_date = "Date Antenatal treatment status 1",
+  ante_status_2      = "Antenatal_treatment_status_2",
+  ante_status_2_date = "Date Antenatal treatment status 2",
+  muac_1             = "Visit_1_muac 1",
+  muac_2             = "Visit_1_muac _2",
+  weight_1           = "Visit_1_weight_1",
+  weight_2           = "Visit_1_weight_2",
+  height             = "Maternal_height"
+))
+
+mother_small <- pick(mother_postpartum, c(
+  study_id           = "Study_ID",
+  delivery_date      = "Delivery_Date",
+  n_infants          = "Infant #",
+  pp_status          = "Post partum status",
+  pp_status_date     = "Post partum status date"
+))
+
+infant_small <- pick(infant, c(
+  study_id           = "Infant_study_ID",
+  birth_date         = "Birth_date",
+  twin_id            = "Twin_ID",
+  infant_status      = "Infant status",
+  infant_status_date = "Infant status date",
+  infant_status_2    = "Second infant status"
+))
+
+background_small <- pick(background, c(
+  study_id           = "Study_ID",
+  age_years          = "Participant_age_in_years",
+  prev_pregnancies   = "#_of_previous_pregnancies",
+  education          = "Level_of_Education"
+))
+```
+
+
+## Link tables
+
+Every woman's first (or only) infant is linked by matching the infant study ID to her ID. The second twin is not linked here (it has a 7 in front of the ID number). This will still be flagged by the "Infant #" variable and twins will be excluded from the primary GA analysis. Every woman in the antenatal card is kept, even if she has no postpartum or infant record.
+
+```{r}
+ga <- merge(antenatal_small, mother_small, by = "study_id",
+            all.x = TRUE)
+ga <- merge(ga, infant_small, by = "study_id",
+            all.x = TRUE)
+ga <- merge(ga, background_small, by = "study_id",
+            all.x = TRUE)
+
+# check it is still one row per woman
+nrow(ga) # should be 1659
+sum(duplicated(ga$study_id)) # should be 0
+names(ga)
+```
+
+## Managing twins information
+Make sure twin information matches between the two variables that record it (n_infants and twin_id). If n_infants = 2, twin_id should be filled out. If n_infants = 1, twin_id should not be filled out. There were no triplets in this study so n_infants should always be 1 or 2. This step also converts n_infants to a number variable.
+
+```{r}
+# convert number of twins to a number variable and make sure no information was lost
+sum(is.na(ga$n_infants))
+ga$n_infants <- as.numeric(ga$n_infants)
+sum(is.na(ga$n_infants)) # should be the same as line above
+
+# compare twin sources
+table(n_infants = ga$n_infants, has_twin_id = !is.na(ga$twin_id),
+      useNA = "ifany")
+
+ga$study_id[(ga$n_infants == 2 & is.na(ga$twin_id)) |
+              (ga$n_infants == 1 & !is.na(ga$twin_id))]
+
+```
+
+
+## Gestational duration
+
+The primary outcome uses the mother's delivery date, but the infant's birth date should match and is used here as a cross-check. Any woman where they differ is listed so the cards can be checked.
+
+```{r}
+# Days between mother's delivery date and the infant's birth date
+ga$delivery_vs_birth <- as.numeric(ga$delivery_date - ga$birth_date)
+
+# Look at how often the agree/disagree/one is missing
+table(ga$delivery_vs_birth, useNA = "ifany")
+
+# Women where both dates exist but differ
+ga[!is.na(ga$delivery_vs_birth) & ga$delivery_vs_birth != 0,
+   c("study_id", "delivery_date", "birth_date", "delivery_vs_birth")]
+
+# Women with a delivery date but no infant birth date and vice versa
+sum(!is.na(ga$delivery_date) & is.na(ga$birth_date))
+sum(is.na(ga$delivery_date) & !is.na(ga$birth_date))
+```
+
+Next, looking at the date of US versus date of enrollment. Since ultrasounds weren't taken until a woman was 12 weeks by fundal height and the ultrasounds were not up and running at the beginning of the study, date of US will not always match date of enrollment. The study started enrollment on August 18, 2023. The first ultrasound was done October 25, 2023. Women who enrolled during this period who have no ultrasound will be excluded later in analysis.
+
+```{r}
+# Women with no ultrasounds at all
+no_us <- is.na(ga$us_date) & is.na(ga$us_ga_days)
+sum(no_us)
+
+# Their enrollment should mainly be in the first two months of the study, look into them if not
+summary(ga$enroll_date[no_us]) # check all the ones that are later enrollment dates
+
+us_start_date <- as.Date("2023-10-25")
+ga[no_us & !is.na(ga$enroll_date) & ga$enroll_date > us_start_date,
+   c("study_id", "enroll_date", "clinic", "ante_status_1", "ante_status_1_date")]  # most of these were miscarriages, look into the rest
+
+# days from enrollment to the first ultrasound (positive = scan after enrollment, which is expected for women enrolled before 12 weeks by fundal height and enrolled in first two months of the study)
+ga$enroll_to_us_days <- as.numeric(ga$us_date - ga$enroll_date)
+
+summary(ga$enroll_to_us_days)
+table(cut(ga$enroll_to_us_days, breaks = c(-Inf, -1, 0, 28, 56, 84, Inf)), useNA = "ifany")
+
+# create enrollment ga variable working back from the ultrasound date
+ga$enroll_ga_days <- ga$us_ga_days - ga$enroll_to_us_days
+summary(ga$enroll_ga_days)
+
+# unlikely scans to check against the physical cards (a scan before enrollment or a ga below 28 days)
+ga[!is.na(ga$enroll_to_us_days) &
+     (ga$enroll_to_us_days < 0 | ga$enroll_ga_days < 28),
+   c("study_id", "enroll_date", "us_date", "us_ga_days", "enroll_ga_days")]
+
+# unlikely scans to check against the physical cards (a scan above 84 days)
+ga[!is.na(ga$enroll_to_us_days) &
+     (ga$enroll_to_us_days >84),
+   c("study_id", "enroll_date", "us_date", "us_ga_days", "enroll_ga_days")]
+```
+
+
+Next, create the gestational duration variable by adding the ga at the first ultrasound to the number of days from ultrasound to delivery
+
+```{r}
+# create gestational duration in days variable
+ga$gest_duration_days <- ga$us_ga_days +
+  as.numeric(ga$delivery_date - ga$us_date)
+
+# create gestational duration in weeks variable
+ga$gest_duration_weeks <- ga$gest_duration_days / 7
+
+# look at how many women have a gestational duration and how many don't
+sum(!is.na(ga$gest_duration_days))
+sum(is.na(ga$gest_duration_days))
+
+# overall histogram to view the gestational duration variable
+summary(ga$gest_duration_weeks)
+hist(ga$gest_duration_weeks, breaks = 40,
+     main = "Gestational duration", xlab = "Weeks")
+
+# look into unlikely values like gestational durations over 44 weeks and below 20 weeks
+ga[which(ga$gest_duration_weeks > 44 | ga$gest_duration_weeks < 20),
+   c("study_id", "us_date", "us_ga_days", "delivery_date", "gest_duration_weeks")]
+
+# look into women with no gestational duration by reason
+missing_gd <- is.na(ga$gest_duration_days)
+table(
+  no_ultrasound = no_us[missing_gd],
+  no_delivery_date = is.na(ga$delivery_date[missing_gd]),
+  useNA = "ifany"
+)
+
+table(ante_status_1 = ga$ante_status_1[missing_gd], useNA = "ifany")
+table(ante_status_2 = ga$ante_status_2[missing_gd], useNA = "ifany")
+
+```
+
+
+## Covariates and descriptive variables
+
+Maternal age and number of prior pregnancies will be covariates in the adjusted analysis, as per the protocol. GA, education, MUAC, and BMI will be used as descriptive variables in a Table 1. Age and previous pregnancies were converted to numbers in cleaning step 04, and enrollment GA was worked back from the ultrasound in the gestational duration section. Missing age (9) and education (1) were checked against the physical background cards and are confirmed missing there too.
+
+```{r}
+# Maternal age (years)
+summary(ga$age_years)
+hist(ga$age_years, breaks = 30, main = "Maternal age", xlab = "Years")
+
+# Number of prior pregnancies
+table(prev_pregnancies = ga$prev_pregnancies, useNA = "ifany") # values of 6 or more were checked against the physical background forms and confirmed as the answer recorded there
+
+# Education level: this question asks about the highest level of education *completed* and we will group into four levels
+table(education = ga$education, useNA = "ifany")
+
+ga$education_group <- NA
+ga$education_group[ga$education == "None"] <- "None"
+ga$education_group[ga$education %in% c("1-3", "4-6")] <- "Some or all of primary (grades 1-6)"
+ga$education_group[ga$education %in% c("7-8", "Junior Secondary")] <- "Some or all of junior secondary (JSS 1-3)"
+ga$education_group[ga$education %in% c("Senior Secondary", "Tertiary")] <- "Senior secondary or higher"
+
+# check each original category lands in one group
+table(ga$education, ga$education_group, useNA = "ifany")
+
+# Enrollment GA in weeks
+ga$enroll_ga_weeks <- ga$enroll_ga_days / 7
+summary(ga$enroll_ga_weeks)
+
+# check whether missing ages and education levels are really missing or not entered
+ga[which(is.na(ga$age_years) | is.na(ga$education)),
+   c("study_id", "age_years", "education")] # after checking, these are all missing from the physical background form
+
+# average the two measurements for enrollment weight and muac and if only one measurement exists, use that one
+ga$enroll_muac <- rowMeans(ga[, c("muac_1", "muac_2")], na.rm = TRUE)
+ga$enroll_weight <- rowMeans(ga[, c("weight_1", "weight_2")], na.rm = TRUE)
+ga$enroll_muac[is.nan(ga$enroll_muac)] <- NA
+ga$enroll_weight[is.nan(ga$enroll_weight)] <- NA
+
+# create enrollment BMI variable
+ga$enroll_bmi <- ga$enroll_weight / (ga$height / 100)^2
+
+summary(ga$enroll_muac)
+summary(ga$enroll_weight)
+summary(ga$enroll_bmi)
+
+hist(ga$enroll_bmi, breaks = 40, main = "Enrollment BMI", xlab = "kg/m2")
+
+# looking at how far apart duplicate measurements are
+ga$muac_diff <- abs(ga$muac_1 - ga$muac_2)
+ga$weight_diff <- abs(ga$weight_1 - ga$weight_2)
+
+summary(ga$muac_diff)
+summary(ga$weight_diff)
+
+# check the physical clinic card if two MUACs differ by more than 0.5cm or two weights differ by more than 0.5kg
+muac_threshold <- 0.5
+weight_threshold <- 0.5
+
+ga[which(ga$muac_diff > muac_threshold),
+   c("study_id", "muac_1", "muac_2", "muac_diff")]
+
+ga[which(ga$weight_diff > weight_threshold),
+   c("study_id", "weight_1", "weight_2", "weight_diff")]
+
+```
+
+
+## mITT exclusion flags
+
+Each exclusion is its own TRUE/FALSE column, so the number excluded for each reason can be counted, and a woman can meet more than one. No one is removed here, the full dataset is saved with the flags and the analysis keeps only women with in_mitt = TRUE
+
+Exclusions for the gestational duration analysis:
+
+- no ultrasound (enrolled before ultrasound was running or didn't get one before they left for another reason)
+- enrollment GA over 30 weeks
+- miscarriage, stillbirth, lost to follow-up antenatally, withdrawal antenatally, or maternal death antenatally
+- twin pregnancy
+- no gestational duration for any other reason
+
+```{r}
+# enrollment GA cutoff is 210 days (30 weeks): women above this threshold are excluded (30+0 is included)
+ga_cutoff_days <- 210
+
+# function to easily check for an exclusion in either antenatal status variable
+status_is <- function(wording) {
+  s1 <- tolower(trimws(ga$ante_status_1))
+  s2 <- tolower(trimws(ga$ante_status_2))
+  (s1 %in% wording) | (s2 %in% wording)
+}
+
+# assigning exclusions
+ga$excl_no_ultrasound  <- is.na(ga$us_date) & is.na(ga$us_ga_days)
+ga$excl_over_30wk      <- !is.na(ga$enroll_ga_days) & ga$enroll_ga_days > ga_cutoff_days
+ga$excl_miscarriage    <- status_is("miscarriage")
+ga$excl_stillbirth     <- status_is("still born")
+ga$excl_ltfu           <- status_is("lost to follow-up")
+ga$excl_withdrawal     <- status_is("withdrawal")
+ga$excl_maternal_death <- status_is("maternal death")
+ga$excl_twins          <- ga$n_infants %in% 2
+ga$excl_no_outcome     <- is.na(ga$gest_duration_days)
+
+# women are in the mITT only if none of the exclusions apply
+excl_cols <- grep("^excl_", names(ga), value = TRUE)
+ga$in_mitt <- rowSums(ga[, excl_cols]) == 0 
+
+# look at how many women each exclusion applies to (a woman can be counted under more than one for now)
+colSums(ga[, excl_cols])
+
+# look at how many women are in the mITT dataset
+sum(ga$in_mitt)
+
+# women with no gestational duration and no other exclusion reason should be checked
+ga$study_id[ga$excl_no_outcome &
+              rowSums(ga[, setdiff(excl_cols, "excl_no_outcome")]) ==
+              0]
+
+```
+
+## One exclusion reason per woman
+For the flow diagram, each excluded woman should only be counted once under one reason. Pregnancy outcomes that result in no live birth will be first, followed by a woman leaving the study prior to delivery (withdrawal, lost to follow-up), followed by analysis exclusions (twins, ga over 30 weeks at enrollment, no ultrasound done, no outcome)
+
+```{r}
+excl_reason_order <- c("excl_maternal_death", "excl_stillbirth", "excl_miscarriage", "excl_withdrawal", "excl_ltfu", "excl_twins", "excl_over_30wk", "excl_no_ultrasound", "excl_no_outcome")
+
+# for each woman, we take the first flag in the reason order that is true. women who have no flags will come back NA and this count should match the number of women in our mITT
+ga$excl_reason <- apply(ga[, excl_reason_order], 1, function(flags) {
+  if (any(flags)) excl_reason_order[which(flags)[1]] else NA
+})
+
+table(ga$excl_reason, useNA = "ifany") # NA count should match ga$in_mitt
+sum(ga$in_mitt)
+```
+
+## Pregnancy outcomes for every woman
+Showing pregnancy outcomes of all women in the study, regardless of their inclusion in the analysis
+
+```{r}
+ga$pregnancy_outcome <- ifelse(ga$excl_maternal_death, "Maternal death",
+                        ifelse(ga$excl_stillbirth, "Stillbirth",
+                        ifelse(ga$excl_miscarriage, "Miscarriage",
+                        ifelse(ga$excl_withdrawal, "Withdrawal",
+                        ifelse(ga$excl_ltfu, "Lost to follow-up",
+                        ifelse(!is.na(ga$delivery_date) & ga$excl_twins, "Live birth, twins", #not including twins with one born stillborn, that is recorded under stillbirth
+                        ifelse(!is.na(ga$delivery_date), "Live birth, singleton",
+                               "No outcome recorded")))))))
+
+table(ga$pregnancy_outcome, useNA = "ifany")
+
+# check it lines up with exclusion reasons correctly
+table(ga$excl_reason, ga$pregnancy_outcome, useNA = "ifany")
+```
+
+
+## Save GA analysis dataset
+Save the full dataset for analysis with every woman and her flag so the participant flow diagram can be built from it and the analysis can select only the women in the mITT dataset. It is named with the date of the data, and an existing file is not overwritten. It does not contain names, villages, or phone numbers.
+
+```{r}
+# take the data date from the converted file name
+data_date <- regmatches(converted_rds, regexpr("\\d{4}-\\d{2}-\\d{2}", converted_rds))
+
+out_path <- file.path(output_folder, paste0("COGENT_ga_analysis", data_date, ".rds"))
+
+if (file.exists(out_path)) {
+  stop("A GA analysis dataset for this date already exists: ", 
+       basename(out_path),
+       ". Move or delete it first if you mean to rebuild it.")
+}
+
+saveRDS(ga, out_path)
+
+# summary of what was saved
+nrow(ga)
+sum(ga$in_mitt)
+```
+
+
+
+

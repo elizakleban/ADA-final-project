@@ -1,0 +1,352 @@
+---
+title: 'COGENT analysis: gestational duration'
+author: "Eliza Kleban"
+date: "2026-11-30"
+output: html_document
+---
+
+
+## What this step does
+
+This step runs the gestational duration analysis for the COGENT study. It reads the GA analysis dataset, describes the participant flow for the consort diagram, builds table 1 for all women, keeps the mITT population, makes treatment vs control groups, and compares gestational duration between groups.
+
+## Settings
+
+The name of the GA analysis dataset from data management step 01 is used here in '03_data_management/analysis_datasets'. This is the only line to change when there is a newer dataset.
+
+** REMINDER: the groups in this file are currently dummy groups for a class project, made in the "Treatment/control group assignment" section. When the real (unblinded) groups are available, replace that section with one that sets 'group_assignment' from the real allocation. Nothing else in this file needs to change. **
+
+```{r}
+analysis_rds <- "COGENT_ga_analysis2026-11-30.rds"
+```
+
+## Packages and folders
+
+Load necessary packages and assign folders for input and output.
+
+```{r}
+library(here)
+library(gtsummary)
+library(rms)
+
+input_folder <- here("03_data_management", "analysis_datasets")
+output_folder <- here("04_analysis", "outputs")
+
+ga_data <- readRDS(file.path(input_folder, analysis_rds))
+```
+
+
+## Participant flow
+
+This shows every woman in the dataset (all 1659 who were enrolled) before anyone is excluded. Pregnancy outcome gives what happened to each woman. Exclusion reason gives why a woman is not in the mITT gestational duration analysis, counting each woman once for only a singular reason (NA means she is included).
+
+```{r}
+nrow(ga_data) # all women in the database
+
+# this shows what happened to all women in the database up until delivery
+table(ga_data$pregnancy_outcome, useNA = "ifany")
+
+# this shows why women are excluded
+table(ga_data$excl_reason, useNA = "ifany")
+
+# this shows the number of women in the analysis
+sum(ga_data$in_mitt)
+```
+
+
+## *** DUMMY Treatment/control group assignment ***
+
+**The COGENT trial is still blinded, so the real treatment groups can't be used yet. For the purposes of the class project, the six blinded group codes are split at random into two dummy groups of three codes each. When we are ready to run the real analysis and unblind, this whole section will change**
+
+```{r}
+# look at the six blinded codes and make sure there are six
+codes <- sort(unique(ga_data$group))
+codes
+length(codes)
+sum(is.na(ga_data$group)) # should be 0 meaning everyone has a group assignment
+
+# pick three codes at random for dummy group 1 and the other three will be for dummy group 0
+set.seed(2026)
+picked <- sample(codes, 3)
+
+ga_data$group_assignment <- ifelse(ga_data$group %in% picked, 1, 0)
+
+# look at how many women are in each group
+table(group_assignment = ga_data$group_assignment, useNA = "ifany")
+```
+
+## Participant flow by group (to be used for Figure 1)
+
+Counts for the CONSORT flow diagram (Figure 1) by group. Pregnancy outcome gives what happened to every woman. Exclusion reason gives why a woman is not in the gestational duration analysis, each woman counted once (NA means she is analyzed). Randomization failures were removed from the database at the time; their number comes from the separate randomization failures excel file.
+
+```{r}
+# women in each group
+table(group = ga_data$group_assignment)
+
+# what happened to each woman, by group
+table(ga_data$pregnancy_outcome, group = ga_data$group_assignment, useNA = "ifany")
+
+# why women were excluded from the analysis by group (NA = analyzed)
+table(ga_data$excl_reason, group = ga_data$group_assignment, useNA = "ifany")
+```
+
+
+## Table 1: characteristics at enrollment
+
+Table describing characteristics of all women enrolled, by group. Continuous variables are shown as median (IQR) and categorical variables as n(%). No p-values are shown for baseline differences. Enrollment GA is missing for the women who had no ultrasound. Number of previous pregnancies is mostly 0 or 1, so for table 1 we will show it as groups (0, 1, 2 , 3 or more).
+
+```{r}
+# missing values by group, written as a short phrase for the footnotes
+missing_by_group <- function(var) {
+m <- tapply(is.na(ga_data[[var]]), ga_data$group_assignment, sum)
+paste(paste0("group ", names(m), " n = ", m), collapse = ", ")
+}
+
+# previous pregnancies shown as groups
+ga_data$prev_pregnancies_group <- cut(ga_data$prev_pregnancies,
+breaks = c(-Inf, 0, 1, 2, Inf),
+labels = c("0", "1", "2", "3 or more"))
+
+# put education levels in order from lowest to highest
+ga_data$education_group <- factor(ga_data$education_group,
+                                  levels = c("None",
+                                             "Some or all of primary (grades 1-6)",
+                                             "Some or all of junior secondary (JSS 1-3)",
+                                             "Senior secondary or higher"))
+
+# check each original count shows up in the right category
+table(ga_data$prev_pregnancies, ga_data$prev_pregnancies_group, useNA = "ifany")
+
+# build Table 1
+table1 <- ga_data |>
+tbl_summary(
+by = group_assignment,
+include = c(age_years, prev_pregnancies_group, education_group, enroll_ga_weeks, enroll_muac, enroll_bmi),
+label = list(
+age_years ~ "Age, median (IQR), y",
+prev_pregnancies_group ~ "Number of previous pregnancies, no. (%)",
+education_group ~ "Highest level of education reached, no. (%)",
+enroll_ga_weeks ~ "Gestational age at enrollment, median (IQR), wk",
+enroll_muac ~ "MUAC at enrollment, median (IQR), cm",
+enroll_bmi ~ "BMI at enrollment, median (IQR), kg/m2"
+),
+statistic = list(all_continuous() ~ "{median} ({p25}, {p75})",
+all_categorical() ~ "{n} ({p})"),
+digits = list(all_continuous() ~ 1),
+missing = "no"
+) |>
+modify_header(label = "Characteristic",
+all_stat_cols() ~ "Group {level}
+N = {n}") |>
+modify_caption("Table 1. Characteristics of participants at enrollment, by group") |>
+# abbreviations as a general note under the table (no number)
+modify_abbreviation("BMI = body mass index; IQR = interquartile range; MUAC = mid-upper arm circumference") |>
+# footnotes attached to the rows they describe (gtsummary numbers them)
+modify_footnote_body(footnote = paste0("Missing: ", missing_by_group("age_years"), "."),
+                     columns = "label",
+                     rows = variable == "age_years" & row_type == "label") |> 
+  modify_footnote_body(footnote = paste0("Highest school level reached; \"some or all\"
+                                         means at least one class was completed at that
+                                         level. Missing: ",
+                                         missing_by_group("education_group"), "."),
+                       columns = "label",
+                       rows = variable == "education_group" & row_type == "label") |>
+modify_footnote_body(footnote = paste0("Worked backwards from the first ultrasound; not available for women with no ultrasound. Missing: ", missing_by_group("enroll_ga_weeks"), "."),
+                     columns = "label",
+                     rows = variable == "enroll_ga_weeks" & row_type == "label") |>
+modify_footnote_body(footnote = "Mean of two measurements, or the single measurement where only one was taken.",
+                     columns = "label",
+                     rows = variable == "enroll_muac" & row_type == "label") |>
+modify_footnote_body(footnote = paste0("Weight is the mean of two measurements, or the single measurement where only one was taken. Missing: ",
+missing_by_group("enroll_bmi"), "."),
+columns = "label",
+rows = variable == "enroll_bmi" & row_type == "label")
+table1
+
+# Save to 04_analysis/outputs as a Word file
+table1 |>
+as_flex_table() |>
+flextable::save_as_docx(path = file.path(output_folder, "table1.docx"))
+```
+
+
+
+## Select the mITT population
+
+Only women with mITT = TRUE are kept for the analysis.
+
+```{r}
+analysis <- ga_data[ga_data$in_mitt, ]
+
+nrow(analysis) # should equal sum(ga_data$in_mitt) from last step
+
+# check everyone has an outcome
+sum(is.na(analysis$gest_duration_days)) # should be 0
+
+```
+
+
+## Gestational duration by group
+
+Before the analysis, gestational duration is viewed by group (summary and histogram). The histograms will also check the assumption for the unadjusted analysis.
+
+```{r}
+# summary of gestational duration (days)
+tapply(analysis$gest_duration_days,
+       analysis$group_assignment, summary)
+
+# histogram for each group
+bins <- seq(196, 322, by = 3)
+y_max <- max(sapply(split(analysis$gest_duration_days, analysis$group_assignment),
+function(x) max(hist(x, breaks = bins, plot = FALSE)$counts)))
+
+par(mfrow = c(1, 2)) # two plots side by side
+for (g in sort(unique(analysis$group_assignment))) {
+hist(analysis$gest_duration_days[analysis$group_assignment == g],
+breaks = bins, xlim = c(196, 322), ylim = c(0, y_max),
+main = paste("Group", g), xlab = "Gestational duration (days)")
+}
+par(mfrow = c(1, 1)) # back to one plot
+```
+
+
+## Unadjusted analysis: Wilcoxon-Mann-Whitney and Hodges-Lehmann
+
+Gestational duration is compared between groups with the Wilcoxon-Mann-Whitney test. The Hodges-Lehmann estimate is the median of all differences between a woman in group 1 and a woman in group 0, with a 95% CI. A positive value means longer gestation in group 1.
+
+```{r}
+gd_group1 <- analysis$gest_duration_days[analysis$group_assignment == 1]
+gd_group0 <- analysis$gest_duration_days[analysis$group_assignment == 0]
+
+wmw <- wilcox.test(gd_group1, gd_group0, conf.int = TRUE, exact = FALSE)
+wmw
+
+# Hodges-Lehmann estimate (days) and 95% CI
+round(c(estimate = unname(wmw$estimate),
+        lower = wmw$conf.int[1],
+        upper = wmw$conf.int[2]), 1)
+```
+
+
+## Adjusted analysis: ordinal logistic regression
+
+Gestational duration is modelled with ordinal logistic regression (orm in the rms package), which treats each distinct value of gestational duration as an ordered level. The model includes group and protocol-defined covariates, maternal age and number of previous pregnancies. The odds ratio for group is the odds of a longer gestation in group 1 compared to group 0; above 1 means longer gestation in group 1. Women missing a covariate are left out of this model (complete case).
+
+```{r}
+fit <- orm(gest_duration_days ~ group_assignment + age_years + prev_pregnancies,
+           data = analysis, x = TRUE, y = TRUE)
+fit
+
+# odds ratio for group with 95% CI
+b <- coef(fit)["group_assignment"]
+se <- sqrt(vcov(fit)["group_assignment",
+                     "group_assignment"])
+round(c(OR = unname(exp(b)),
+        lower = unname(exp(b - 1.96 * se)),
+        upper = unname(exp(b + 1.96 * se))), 2)
+
+# number of women in the model and how many were left out for missing a covariate
+fit$stats["Obs"]
+nrow(analysis) - fit$stats["Obs"]
+```
+
+## Checking the model assumptions
+
+Multicollinearity is checked with VIF. Values well below 5 mean the predictors are not too closely related.
+
+Proportional odds means the group odds ratio is the same wherever gestational duration is cut. It will be checked by cutting gestational duration at its 25th, 50th, and 75th percentiles, fitting a logistic regression at each cut with the same predictors, and comparing the group odds ratios. Similar odds ratios support the assumption.
+
+```{r}
+# multicollinearity
+preds <- c("group_assignment", "age_years", "prev_pregnancies")
+pred_data <- analysis[complete.cases(analysis[, preds]), preds]
+
+vifs <- sapply(preds, function(v) {
+  r2 <- summary(lm(reformulate(setdiff(preds, v), response = v), data = pred_data))$r.squared
+  1 / (1- r2)
+})
+round(vifs, 2)
+
+# proportional odds: group odds ratio at three cut-points
+cuts <- quantile(analysis$gest_duration_days, c(0.25, 0.50, 0.75))
+po_check <- sapply(cuts, function(k) {
+  m <- glm(I(gest_duration_days > k) ~ group_assignment + age_years + prev_pregnancies,
+           data = analysis, family = binomial)
+  exp(coef(m)["group_assignment"])
+})
+names(po_check) <- paste0("cut at ", cuts, " days")
+round(po_check, 2)
+
+# Brant test for proportional odds.
+# the Brant test needs a standard proportional odds model (polr) with only a few outcome categories, so gestational duration is grouped into quartiles here.
+
+library(MASS)
+library(brant)
+
+analysis$gd_quartile <- cut(analysis$gest_duration_days,
+                            breaks = quantile(analysis$gest_duration_days, c(0, 0.25, 0.50, 0.75, 1)),
+                            include.lowest = TRUE, ordered_result = TRUE)
+
+# check each quartile has women in it
+table(analysis$gd_quartile, useNA = "ifany")
+
+# proportional odds model with the same predictors as the orm model
+po_fit <- polr(gd_quartile ~ group_assignment + age_years + prev_pregnancies,
+               data = analysis, Hess = TRUE)
+# Brant test: p > 0.05 means no evidence the proportional odds assumption is violated
+brant(po_fit)
+```
+
+
+## Table 2: gestational duration by group
+
+```{r}
+# median (IQR) gestational duration in each group
+med_iqr <- function(x) {
+  q <- quantile(x, c(0.25, 0.50, 0.75))
+  paste0(q[2], " (", q[1], ", ", q[3], ")")
+}
+
+table2 <- data.frame(
+  " "       = c("N",
+                "Gestational duration, median (IQR), days",
+                "Unadjusted difference, days (95% CI)",
+                "Adjusted OR (95% CI)"),
+  "Group 0" = c(length(gd_group0), med_iqr(gd_group0), "Reference", "Reference"),
+  "Group 1" = c(length(gd_group1), med_iqr(gd_group1),
+                paste0(round(wmw$estimate, 1), " (", round(wmw$conf.int[1], 1), ", ",
+                       round(wmw$conf.int[2], 1), ")"),
+                paste0(round(exp(b), 2), " (", round(exp(b - 1.96 * se), 2), ", ",
+                       round(exp(b + 1.96 * se), 2), ")")),
+  check.names = FALSE
+)
+table2
+
+flextable::flextable(table2) |>
+  flextable::autofit() |>
+  flextable::save_as_docx(path = file.path(output_folder, "table2.docx"))
+```
+
+
+## Figure 2: distribution of gestational duration by group
+
+```{r}
+png(file.path(output_folder, "figure2_gestational_duration.png"),
+width = 2000, height = 900, res = 200)
+par(mfrow = c(1, 2))
+for (g in sort(unique(analysis$group_assignment))) {
+  x <- analysis$gest_duration_days[analysis$group_assignment == g]
+  hist(x, breaks = bins, xlim = c(196, 322), ylim = c(0, y_max),
+       main = paste("Group", g), xlab = "Gestational duration (days)")
+  q <- quantile(x, c(0.25, 0.50, 0.75))
+  abline(v = q[2], lwd = 2)
+  abline(v = q[c(1, 3)], lty = 2)
+  legend("topleft", bty = "n", cex = 0.8,
+         legend = c(paste0("Median: ", q[2], " days"), 
+                    paste0("IQR: ", q[1], " to ", q[3], " days")),
+                     lwd = c(2, 1), lty = c(1, 2))
+}
+par(mfrow = c(1, 1))
+dev.off()
+```
+

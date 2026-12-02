@@ -1,0 +1,302 @@
+---
+title: "COGENT cleaning, step 04: Convert variables"
+author: "Eliza Kleban"
+output: html_document
+date: "2026-11-12"
+---
+
+## What this step does
+This step converts variables from the Access database into the format they need to be in for the analysis.
+
+## Settings
+
+This is the only line to change when a new version of the database is ready. It is the names of the .rds copy made by step 01, in `01_raw_data`. Only the single database is included here because single and double databases will be reconciled and identical before this step
+
+```{r settings}
+single_rds <- "COGENT_single_blinded_2026-11-30.rds"
+```
+
+
+## Packages and folders
+
+Load the necessary packages and set the input and output folders. Read the RDS file.
+
+```{r packages, message = FALSE}
+library(here)
+
+raw_folder    <- here("01_raw_data")
+output_folder <- here("02_cleaning", "cleaned_data")
+
+single_db <- readRDS(here("01_raw_data", single_rds))
+```
+
+
+## Exploring how the variables are stored in antenatal card
+
+```{r}
+# look at the antenatal table first
+ante <- single_db[["tbl_Clinic_Mother_Antenatal"]]
+
+# list all column names
+names(ante)
+
+# look at classes of all variables
+sapply(ante, class)
+
+# look at how date values are stored in an example date column
+head(unique(ante$Date_of_US))
+```
+Since date variables are currently stored as character variables, they need to be converted to date format
+
+# Convert date variables to date format
+
+```{r}
+#make a list of all date columns
+date_cols <- c("Date_of_US", "Estimated_delivery_date", "Visit_1_date", "Visit_2_date", "Visit_3_date", "Visit_4_date", "Visit_5_date", "Visit_6_date", "Visit_7_date", "Visit_8_date", "Visit_9_date", "Missed_antnatal_visit_1", "Missed_antnatal_visit_2", "Missed_antnatal_visit_3", "Missed_antnatal_visit_4", "Date Antenatal treatment status 1", "Date Antenatal treatment status 2", "Date Antenatal treatment status 3", "Azithromycin_Enrollment_Date", "Azithromycin_28-34wks_Date", "Albendazole_date", "Bednet_date", "HIV/VCT_Test_Date", paste0("SP_Date_", 1:8), paste0("Depression_Screening_date_", 1:7), "Depression_screening_date_8", "Birth_kit_date", "Blood_spot_at_enrollment", "Blood_spot_wk_32-36")
+date_cols
+
+# check I got them all
+setdiff(date_cols, names(ante)) # should be "character(0)"
+
+# convert them all under a new dataset called ante_conv
+ante_conv <- ante
+ante_conv[date_cols] <- lapply(ante_conv[date_cols], as.Date, format = "%Y-%m-%d")
+
+# check new variables are date variables
+table(sapply(ante_conv[date_cols], class))
+
+# check missingness is the same
+missing_check <- data.frame(
+  before = colSums(is.na(ante[date_cols])),
+  after = colSums(is.na(ante_conv[date_cols]))
+)
+missing_check[missing_check$before != missing_check$after, ] # before and after columns should match
+
+# check dates are plausible
+sapply(ante_conv[date_cols], function(x) as.character(range(x, na.rm = TRUE)))
+```
+
+
+# converting ultrasound gestational age variable
+```{r}
+# look at how the variable is stored
+table(ante$US_Gestational_Age, useNA = "ifany") #make sure they all fit the wk+dd format
+
+# create a variable that removes any unseen spaces
+ga_text <- gsub(" ","", ante$US_Gestational_Age)
+
+# create a GA weeks (everything before the +)
+ga_weeks <- as.numeric(sub("\\+.*", "", ga_text))
+
+# create a GA days (everything after the +)
+ga_days_part <- ifelse(grepl("\\+", ga_text),
+                       as.numeric(sub(".*\\+", "", ga_text)),
+                       NA)
+
+# check everything is plausible
+table(ga_days_part, useNA = "ifany") # should be only 0 to 6 or NA
+range(ga_weeks, na.rm = TRUE) # should be only plausible weeks
+
+# create ga age at ultrasound variable by combining the weeks and days
+ante_conv$US_GA_days <- ga_weeks * 7 + ga_days_part
+
+# check the new variable and make sure none are missing
+sum(is.na(ante$US_Gestational_Age))
+sum(is.na(ante_conv$US_GA_days))
+range(ante_conv$US_GA_days, na.rm = TRUE)
+
+# list any study IDs whose GAs couldn't be converted (wrong format to fix)
+ante$Study_ID[is.na(ante_conv$US_GA_days) & !is.na(ante$US_Gestational_Age)] # should be 0 before going on
+
+```
+
+# Converting visit 1 measurements
+Converting enrollment MUAC, weight, and height to number variables so we can add these to table 1 to describe the population
+
+```{r}
+# look at visit 1 columns
+grep("Visit_1_", names(ante), value = TRUE)
+
+# look at the measurement columns
+measure_cols <- c("Visit_1_muac 1", "Visit_1_muac _2", "Visit_1_weight_1", "Visit_1_weight_2", "Maternal_height")
+
+# looking at how the values in measurement columns are stores
+lapply(ante[measure_cols], function(x) head(unique(x), 10))
+
+# convert them to numbers
+ante_conv[measure_cols] <- lapply(ante[measure_cols], as.numeric)
+
+# check nothing was lost
+measure_missing_check <- data.frame(
+  before = colSums(is.na(ante[measure_cols])),
+  after  = colSums(is.na(ante_conv[measure_cols]))
+)
+measure_missing_check
+
+# check values are plausible
+sapply(ante_conv[measure_cols], range, na.rm = TRUE)
+
+```
+
+
+
+## Exploring how the variables are stored in infant card
+
+```{r}
+# look at the infant table
+infant <- single_db[["tbl_Clinic_infant"]]
+
+# list all column names
+names(infant)
+
+# look at classes of all variables
+sapply(infant, class)
+
+# look at how date values are stored in an example date column
+head(unique(infant$Birth_date))
+```
+Since date variables are currently stored as character variables, they need to be converted to date format
+
+# Convert date variables to date format
+
+```{r}
+#make a list of all date columns
+infant_date_cols <- c("Birth_date", "Visit_post_birth_date", "Visit 6wks date", "Visit 3mos date", "Visit 6mos date", "Visit 9mos date", "If NO when did they stop?", "If OTHER when did this change?", "Infant status date", "Second infant status date") 
+infant_date_cols
+
+# check I got them all
+setdiff(infant_date_cols, names(infant)) # should be "character(0)"
+
+# convert them all under a new dataset called infant_conv
+infant_conv <- infant
+infant_conv[infant_date_cols] <- lapply(infant_conv[infant_date_cols], as.Date, format = "%Y-%m-%d")
+
+# check new variables are date variables
+table(sapply(infant_conv[infant_date_cols], class))
+
+# check missingness is the same
+infant_missing_check <- data.frame(
+  before = colSums(is.na(infant[infant_date_cols])),
+  after = colSums(is.na(infant_conv[infant_date_cols]))
+)
+infant_missing_check[infant_missing_check$before != infant_missing_check$after, ] # before and after columns should match
+
+# check dates are plausible
+sapply(infant_conv[infant_date_cols], function(x) as.character(range(x, na.rm = TRUE)))
+```
+
+
+
+## Exploring how the variables are stored in mother postpartum card
+
+```{r}
+# look at the mother postpartum table
+mother_pp <- single_db[["tbl_Clinic_Mother_Post_Partum"]]
+
+# list all column names
+names(mother_pp)
+
+# look at classes of all variables
+sapply(mother_pp, class)
+
+# look at how date values are stored in an example date column
+head(unique(mother_pp$Delivery_Date))
+```
+Since date variables are currently stored as character variables, they need to be converted to date format
+
+# Convert date variables to date format
+
+```{r}
+#make a list of all date columns
+mother_date_cols <- c("Delivery_Date", "Visit 6wks date", "Visit 3mos date", "Visit 6mos date", "Visit 9mos date", "Missed visit1", "Missed visit 2", "Missed visit 3", "Post partum status date") 
+mother_date_cols
+
+# check I got them all
+setdiff(mother_date_cols, names(mother_pp)) # should be "character(0)"
+
+# convert them all under a new dataset called mother_conv
+mother_conv <- mother_pp
+mother_conv[mother_date_cols] <- lapply(mother_conv[mother_date_cols], as.Date, format = "%Y-%m-%d")
+
+# check new variables are date variables
+table(sapply(mother_conv[mother_date_cols], class))
+
+# check missingness is the same
+mother_missing_check <- data.frame(
+  before = colSums(is.na(mother_pp[mother_date_cols])),
+  after = colSums(is.na(mother_conv[mother_date_cols]))
+)
+mother_missing_check[mother_missing_check$before != mother_missing_check$after, ] # before and after columns should match
+
+# check dates are plausible
+sapply(mother_conv[mother_date_cols], function(x) as.character(range(x, na.rm = TRUE)))
+```
+
+## Exploring how the variables are stored in background card
+
+```{r}
+# look at the background table
+background <- single_db[["tbl_Background_Demogrphic_Form_CMW"]]
+
+# list all column names
+names(background)
+
+# look at classes of all variables
+sapply(background, class)
+
+
+```
+
+# transform participant age and number of prior pregnancies to numeric
+
+```{r}
+#make new background form
+background_conv <- background
+
+#make number of prior pregnancies and participant age numeric
+background_conv$Participant_age_in_years <- as.numeric(background$Participant_age_in_years)
+background_conv$`#_of_previous_pregnancies` <- as.numeric(background$`#_of_previous_pregnancies`)
+
+# check missingness
+sum(is.na(background$Participant_age_in_years)); sum(is.na(background_conv$Participant_age_in_years))
+
+sum(is.na(background$'#_of_previous_pregnancies')); sum(is.na(background_conv$'#_of_previous_pregnancies'))  
+  
+# check how the prior pregnancies, age, and education variables look
+range(background_conv$Participant_age_in_years, na.rm = TRUE) #range is 13 to 41, looks okay
+table(background_conv$`#_of_previous_pregnancies`, useNA = "ifany") # double check the physical forms for those 6 and above
+table(background_conv$Level_of_Education, useNA = "ifany")
+
+
+
+
+```
+
+## Save the converted tables
+
+The converted tables are saved together as one file in `02_cleaning/cleaned_data`,
+named with the date of the data, so data management can read them. An existing
+file is never overwritten.
+
+```{r}
+converted <- list(
+  antenatal         = ante_conv,
+  mother_postpartum = mother_conv,
+  infant            = infant_conv,
+  background        = background_conv
+)
+
+# take the data date from the file name, e.g. "2026-10-31"
+data_date <- sub(".*_(\\d{4}-\\d{2}-\\d{2})\\.rds$", "\\1", single_rds)
+
+out_path <- file.path(output_folder, paste0("COGENT_converted_", data_date, ".rds"))
+
+if (file.exists(out_path)) {
+  stop("A converted file for this date already exists: ", basename(out_path),
+       ". Move or delete it first if you mean to rebuild it.")
+}
+
+saveRDS(converted, out_path)
+```
+
+
